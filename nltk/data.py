@@ -38,6 +38,7 @@ import os
 import pickle
 import re
 import sys
+import tempfile
 import textwrap
 import urllib.request
 import zipfile
@@ -51,6 +52,7 @@ from urllib.request import url2pathname
 from nltk.pathsec import ZipFile
 from nltk.pathsec import open as _secure_open
 from nltk.pathsec import urlopen as _secure_urlopen
+from nltk.pathsec import validate_path as _validate_path
 
 # Reject unsafe no-protocol paths: traversal segments, trailing '..', absolute paths,
 # backslashes, Windows drive letters. Use a raw-string pattern and do not anchor only
@@ -173,6 +175,59 @@ else:
 ######################################################################
 # Util Functions
 ######################################################################
+
+
+def make_staging_dir(prefix="nltk_"):
+    """Create a fresh private directory for NLTK's own output, inside a data root.
+
+    NLTK's save helpers default here so their output lands within the security
+    sandbox (every ``nltk.data.path`` entry is an allowed root) on all platforms,
+    including Linux where the shared ``/tmp`` is deliberately not a root. The
+    directory is created with ``tempfile.mkdtemp`` (mode 0700, unpredictable name)
+    under the first ``nltk.data.path`` entry that can be written to.
+
+    :param prefix: filename prefix for the created directory. It is a name
+        fragment, not a path: a separator or NUL in it is refused, since
+        ``mkdtemp`` concatenates it onto the data root and a path-shaped prefix
+        would stage the directory outside it.
+    :type prefix: str
+    :return: the absolute path of the created directory.
+    :rtype: str
+    :raises ValueError: if *prefix* contains a path separator or NUL.
+    :raises PermissionError: if no ``nltk.data.path`` entry is writable, in which
+        case the caller should pass an explicit destination directory.
+    """
+    prefix = str(prefix)
+    if (
+        "\x00" in prefix
+        or "/" in prefix
+        or "\\" in prefix
+        or os.sep in prefix
+        or (os.altsep and os.altsep in prefix)
+    ):
+        raise ValueError(
+            f"Invalid staging directory prefix {prefix!r}: must be a single "
+            "filename fragment (no path separators or NUL)"
+        )
+    for root in path:
+        base = os.path.expanduser(str(root.path if hasattr(root, "path") else root))
+        try:
+            os.makedirs(base, exist_ok=True)
+            staged = tempfile.mkdtemp(prefix=prefix, dir=base)
+        except OSError:
+            continue
+        # Confirm the directory really landed inside the sandbox before handing
+        # it out; remove it again rather than leave an unusable dir behind.
+        try:
+            _validate_path(staged, context="make_staging_dir")
+        except BaseException:
+            os.rmdir(staged)
+            raise
+        return staged
+    raise PermissionError(
+        f"No writable NLTK data root to stage output in (tried {len(path)} "
+        "nltk.data.path entries); pass an explicit destination directory."
+    )
 
 
 def gzip_open_unicode(

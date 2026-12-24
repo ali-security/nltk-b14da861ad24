@@ -346,9 +346,10 @@ class TestPerceptronSaveSquat:
         t.classes = {"NN", "DT"}
         return t
 
-    def test_benign_save_is_private_and_roundtrips(self):
-        base = tempfile.mkdtemp()
-        loc = os.path.join(base, "model_dir")
+    def test_benign_save_is_private_and_roundtrips(self, restricted_sandbox):
+        # Staged inside a registered data root: save_to_json refuses any
+        # destination outside the pathsec sandbox (GHSA-8mgp-746c-j5xp).
+        loc = os.path.join(restricted_sandbox, "model_dir")
         t = self._tagger()
         t.save_to_json(lang="eng", loc=loc)
         files = os.listdir(loc)
@@ -356,12 +357,27 @@ class TestPerceptronSaveSquat:
         for f in files:
             # written model must not be group-/world-readable (CWE-377/378)
             assert (os.stat(os.path.join(loc, f)).st_mode & 0o077) == 0
+        from nltk.tag.perceptron import PerceptronTagger
 
-    def test_symlinked_save_location_is_refused(self):
-        # The default save dir is a guessable name in a shared temp dir; a local
-        # attacker who pre-plants a symlink there must not capture/redirect the
-        # model write.
-        base = tempfile.mkdtemp()
+        loaded = PerceptronTagger(load=True, lang="eng", loc=loc)
+        assert loaded.model.weights == t.model.weights
+        assert loaded.tagdict == t.tagdict
+
+    def test_absolute_outside_loc_is_refused(self, sandbox):
+        loc = os.path.join(str(sandbox), "model_dir")
+        with pytest.raises(PermissionError):
+            self._tagger().save_to_json(lang="eng", loc=loc)
+        assert not os.path.exists(loc), "save_to_json wrote outside the sandbox"
+
+    def test_traversal_loc_is_refused(self, restricted_sandbox):
+        loc = os.path.join(restricted_sandbox, "..", "..", "escaped_model_dir")
+        with pytest.raises((PermissionError, ValueError)):
+            self._tagger().save_to_json(lang="eng", loc=loc)
+
+    def test_symlinked_save_location_is_refused(self, restricted_sandbox):
+        # A local attacker who pre-plants a symlink at a caller-chosen save dir
+        # must not capture/redirect the model write, even inside the sandbox.
+        base = restricted_sandbox
         victim = os.path.join(base, "attacker_dir")
         os.makedirs(victim)
         squat = os.path.join(base, "squat")
@@ -370,10 +386,10 @@ class TestPerceptronSaveSquat:
             self._tagger().save_to_json(lang="eng", loc=squat)
         assert not os.listdir(victim), "write leaked through the symlink"
 
-    def test_world_writable_save_location_is_refused(self):
+    def test_world_writable_save_location_is_refused(self, restricted_sandbox):
         # A pre-existing real dir at the guessable name that is world-writable
         # (an attacker could drop files in it / read the model back) is refused.
-        base = tempfile.mkdtemp()
+        base = restricted_sandbox
         loc = os.path.join(base, "shared")
         os.makedirs(loc)
         os.chmod(loc, 0o777)
